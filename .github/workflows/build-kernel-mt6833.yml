@@ -908,7 +908,7 @@ jobs:
         continue-on-error: true
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
-          CHAT_ID: ${{ secrets.CHAT_ID }}
+          CHAT_ID: ${{ vars.CHAT_ID }}
           CAPTION: ${{ steps.gen_caption.outputs.caption }}
         run: |
           set -e
