@@ -26,7 +26,7 @@ CHAT_ID_RAW = os.environ.get("CHAT_ID", "").strip()
 MESSAGE_THREAD_ID = os.environ.get("MESSAGE_THREAD_ID")
 RUN_URL = os.environ.get("RUN_URL")
 TITLE = os.environ.get("TITLE", "Kernel")
-VERSION = os.environ.get("VERSION")
+VERSION = os.environ.get("GITHUB_RUN_NUMBER") or os.environ.get("VERSION")
 BRANCH = os.environ.get("BRANCH")
 
 API_ID = int(os.environ.get("TG_API_ID", "21724"))
@@ -35,8 +35,6 @@ API_HASH = os.environ.get("TG_API_HASH", "3e0cb5efcd52300aec5994fdfc5bdc16")
 BOT_API_BINARY = os.environ.get("BOT_API_BINARY", "./telegram-bot-api-binary")
 BOT_API_PORT = int(os.environ.get("BOT_API_PORT", "8081"))
 BOT_API_BASE_URL = f"http://127.0.0.1:{BOT_API_PORT}"
-
-NIGHTLY_LINK = "https://nightly.link/Baka-SU/BakaSU/workflows/build-manager/main/Manager-debug.zip"
 
 asyncio_helper.API_URL = f"{BOT_API_BASE_URL}/bot{{0}}/{{1}}"
 asyncio_helper.FILE_URL = f"{BOT_API_BASE_URL}/file/bot{{0}}/{{1}}"
