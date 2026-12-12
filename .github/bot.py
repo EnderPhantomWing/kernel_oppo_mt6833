@@ -24,7 +24,7 @@ BOT_TOKEN = os.environ.get("BOT_TOKEN")
 CHAT_ID_RAW = os.environ.get("CHAT_ID", "").strip()
 MESSAGE_THREAD_ID = os.environ.get("MESSAGE_THREAD_ID")
 RUN_URL = os.environ.get("RUN_URL")
-TITLE = os.environ.get("TITLE", "Kernel")
+TITLE = os.environ.get("TITLE", "Kernel for PFGM00")
 VERSION = os.environ.get("GITHUB_RUN_NUMBER") or os.environ.get("VERSION")
 BRANCH = os.environ.get("BRANCH")
 
