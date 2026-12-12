@@ -470,8 +470,10 @@ jobs:
           ./LXC-DOCKER-OPEN-CONFIG.sh android-kernel/arch/arm64/configs/PFGM00_defconfig -w
 
           cd android-kernel
-          sed -i '/CONFIG_MTK_TASK_TURBO/d' arch/arm64/configs/PFGM00_defconfig
-          echo "# CONFIG_MTK_TASK_TURBO is not set" >> arch/arm64/configs/PFGM00_defconfig
+          # 上面的脚本会打开 SCHED_AUTOGROUP，而 MTK 的 SCHED_HMP 依赖 !SCHED_AUTOGROUP：SCHED_HMP、
+          # MTK_SCHED_BOOST 会被连带关掉，task_turbo 用的 cpu_prefer 也就没了。Docker / LXC 用不到它
+          sed -i '/CONFIG_SCHED_AUTOGROUP/d' arch/arm64/configs/PFGM00_defconfig
+          echo "# CONFIG_SCHED_AUTOGROUP is not set" >> arch/arm64/configs/PFGM00_defconfig
           # 安卓的 cpu cgroup 没有配置 cpu.rt_runtime_us，开了它音频/显示的实时线程会拿不到实时优先级
           sed -i '/CONFIG_RT_GROUP_SCHED/d' arch/arm64/configs/PFGM00_defconfig
           echo "# CONFIG_RT_GROUP_SCHED is not set" >> arch/arm64/configs/PFGM00_defconfig
