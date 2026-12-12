@@ -85,7 +85,7 @@ jobs:
 
       - name: Cache Bot API Binary
         id: cache-bot-api
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: telegram-bot-api-binary
           key: CI-telegram-bot-api-${{ hashFiles('telegram-bot-api-status') }}
@@ -115,7 +115,7 @@ jobs:
           ./telegram-bot-api-binary --version 2>&1 | head -n3 || true
 
       - name: Upload Binary
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: telegram-bot-api-binary
           path: telegram-bot-api-binary
@@ -842,28 +842,28 @@ jobs:
           ls -lh "${FINAL_NAME}"
 
       - name: 上传 AK3 包
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ak3-${{ matrix.root }}
           path: kernel_workspace/AK3-*.zip
           if-no-files-found: error
 
       - name: 上传内核镜像
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: image-${{ matrix.root }}
           path: kernel_workspace/Image-*.gz
           if-no-files-found: error
 
       - name: 上传重建的 boot 镜像
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: boot-${{ matrix.root }}
           path: kernel_workspace/boot-*.img
           if-no-files-found: error
 
       - name: 上传版本信息
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: version-info-${{ matrix.root }}
           path: |
@@ -873,7 +873,7 @@ jobs:
 
       - name: 上传构建配置与内核符号表
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: build-config-${{ matrix.root }}
           path: |
@@ -950,7 +950,7 @@ jobs:
       # ================================================================
       - name: Download Telegram Bot API Binary
         if: ${{ inputs.tg }}
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: telegram-bot-api-binary
           path: .
