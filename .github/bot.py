@@ -3,7 +3,6 @@ import os
 import random
 import re
 import sys
-import json
 from pathlib import Path
 
 from telebot import asyncio_helper
@@ -36,83 +35,13 @@ BOT_API_BINARY = os.environ.get("BOT_API_BINARY", "./telegram-bot-api-binary")
 BOT_API_PORT = int(os.environ.get("BOT_API_PORT", "8081"))
 BOT_API_BASE_URL = f"http://127.0.0.1:{BOT_API_PORT}"
 
+NIGHTLY_LINK = "https://github.com/EnderPhantomWing/kernel_oppo_mt6833/releases/latest"
+
 asyncio_helper.API_URL = f"{BOT_API_BASE_URL}/bot{{0}}/{{1}}"
 asyncio_helper.FILE_URL = f"{BOT_API_BASE_URL}/file/bot{{0}}/{{1}}"
 asyncio_helper.REQUEST_TIMEOUT = 600
 
-GITHUB_EVENT_PATH = os.environ.get("GITHUB_EVENT_PATH")
-if GITHUB_EVENT_PATH and os.path.isfile(GITHUB_EVENT_PATH):
-    with open(GITHUB_EVENT_PATH, "r") as _f:
-        GITHUB_EVENT = json.load(_f)
-else:
-    GITHUB_EVENT = {}
-GITHUB_REF_TYPE = os.environ.get("GITHUB_REF_TYPE", "")
-
 process = None
-
-commit_message = ""
-commit_url = ""
-commit_label = ""
-
-
-# ============================================================
-# commit 消息解析
-# ============================================================
-def format_commit_messages(commits, max_length=600):
-    formatted_commits = []
-    commits_to_show = commits[::-1]
-
-    for index, commit in enumerate(commits_to_show):
-        message = commit["message"].strip()
-        if len(message) > 200:
-            message = message[:197] + "..."
-
-        author = commit.get("author") or {}
-        username = author.get("username") or author.get("name") or "unknown"
-        message += f" by {username}"
-
-        remaining = len(commits_to_show) - index - 1
-        candidate_commits = formatted_commits + [message]
-        candidate_message = "\n------\n".join(candidate_commits)
-        if remaining:
-            candidate_message += f"\n(other {remaining} commits)"
-
-        if len(candidate_message) > max_length:
-            omitted_count = len(commits_to_show) - index
-            omitted_message = f"(other {omitted_count} commits)"
-            truncated = "\n------\n".join(formatted_commits)
-            if truncated:
-                truncated += "\n"
-            return truncated + omitted_message
-
-        formatted_commits.append(message)
-
-    return "\n------\n".join(formatted_commits)
-
-
-try:
-    if "commits" in GITHUB_EVENT:
-        commit_message = format_commit_messages(GITHUB_EVENT["commits"])
-    elif "head_commit" in GITHUB_EVENT:
-        msg = GITHUB_EVENT["head_commit"]["message"]
-        if len(msg) > 200:
-            msg = msg[:197] + "..."
-        commit_message = msg.strip()
-    else:
-        commit_message = "(no commit message)"
-except Exception:
-    from traceback import print_exc
-
-    print_exc()
-    commit_message = "(Unexpected Error! So no commit message)"
-
-if "compare" in GITHUB_EVENT:
-    commit_url = GITHUB_EVENT["compare"]
-    commit_label = "Compare"
-elif "head_commit" in GITHUB_EVENT:
-    head = GITHUB_EVENT["head_commit"]
-    commit_url = head.get("html_url") or head.get("url")
-    commit_label = "Commit"
 
 
 # ============================================================
@@ -218,28 +147,34 @@ async def wait_for_bot_api():
 
 
 # ============================================================
-# 富消息构造
+# 富消息构造（Workflow / Debug 链接放到最下方）
 # ============================================================
 def get_rich_message(extra_caption=None):
     blocks = [
         InputRichBlockSectionHeading(text=RichTextBold(TITLE), size=1),
         InputRichBlockParagraph(text=f"Branch: {BRANCH} · #ci_{VERSION}"),
-        InputRichBlockPreformatted(text=commit_message),
     ]
-    links = []
-    if commit_url:
-        links += [RichTextUrl(commit_label, commit_url), "   ·   "]
-    links += [
-        RichTextUrl("Workflow run", RUN_URL),
-        "   ·   ",
-        RichTextUrl("Latest Debug build", NIGHTLY_LINK),
-    ]
-    blocks.append(InputRichBlockParagraph(text=links))
+
+    if extra_caption:
+        blocks.append(InputRichBlockPreformatted(text=extra_caption))
+
     blocks.append(
         InputRichBlockParagraph(
             text=RichTextBold("⚠️⚠️ PLEASE BACKUP BEFORE INSTALLATION ⚠️⚠️")
         )
     )
+
+    # 链接放到最下面
+    blocks.append(
+        InputRichBlockParagraph(
+            text=[
+                RichTextUrl("Workflow run", RUN_URL),
+                "   ·   ",
+                RichTextUrl("Latest build", NIGHTLY_LINK),
+            ]
+        )
+    )
+
     return InputRichMessage(blocks=blocks, skip_entity_detection=True)
 
 
