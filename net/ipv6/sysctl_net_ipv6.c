@@ -153,7 +153,6 @@ static int __net_init ipv6_sysctl_net_init(struct net *net)
 	struct ctl_table *ipv6_table;
 	struct ctl_table *ipv6_route_table;
 	struct ctl_table *ipv6_icmp_table;
-	struct ctl_table_header *vzw_hdr;
 	int err;
 
 	err = -ENOMEM;
@@ -193,10 +192,6 @@ static int __net_init ipv6_sysctl_net_init(struct net *net)
 		register_net_sysctl(net, "net/ipv6/icmp", ipv6_icmp_table);
 	if (!net->ipv6.sysctl.icmp_hdr)
 		goto out_unregister_route_table;
-
-	vzw_hdr = register_net_sysctl(net, "net", net_table);
-	if (!vzw_hdr)
-		pr_info("[mtk_net] register net sysctl optr is fail.\n");
 
 	err = 0;
 out:
@@ -239,6 +234,7 @@ static struct pernet_operations ipv6_sysctl_net_ops = {
 };
 
 static struct ctl_table_header *ip6_header;
+static struct ctl_table_header *optr_header;
 
 int ipv6_sysctl_register(void)
 {
@@ -248,6 +244,15 @@ int ipv6_sysctl_register(void)
 	if (!ip6_header)
 		goto out;
 
+	/*
+	 * sysctl_optr is a global, so register it once in init_net like
+	 * ipv6_rotable. Registering it from ipv6_sysctl_net_init() leaked
+	 * the header on every netns exit.
+	 */
+	optr_header = register_net_sysctl(&init_net, "net", net_table);
+	if (!optr_header)
+		pr_info("[mtk_net] register net sysctl optr is fail.\n");
+
 	err = register_pernet_subsys(&ipv6_sysctl_net_ops);
 	if (err)
 		goto err_pernet;
@@ -255,12 +260,14 @@ out:
 	return err;
 
 err_pernet:
+	unregister_net_sysctl_table(optr_header);
 	unregister_net_sysctl_table(ip6_header);
 	goto out;
 }
 
 void ipv6_sysctl_unregister(void)
 {
+	unregister_net_sysctl_table(optr_header);
 	unregister_net_sysctl_table(ip6_header);
 	unregister_pernet_subsys(&ipv6_sysctl_net_ops);
 }

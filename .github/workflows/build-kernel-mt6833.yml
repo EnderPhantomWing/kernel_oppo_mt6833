@@ -347,7 +347,7 @@ jobs:
         run: |
           cd $GITHUB_WORKSPACE/kernel_workspace
           git clone -b "$BRANCH" \
-            https://github.com/EnderPhantomWing/kernel_oppo_mt6833.git android-kernel
+            "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" android-kernel
 
       - name: 设置 ccache
         uses: hendrikmuhs/ccache-action@v1.2
@@ -470,19 +470,15 @@ jobs:
           ./LXC-DOCKER-OPEN-CONFIG.sh android-kernel/arch/arm64/configs/PFGM00_defconfig -w
 
           cd android-kernel
-          sed -i '/CONFIG_MTK_TASK_TURBO/d' arch/arm64/configs/PFGM00_defconfig
-          echo "# CONFIG_MTK_TASK_TURBO is not set" >> arch/arm64/configs/PFGM00_defconfig
+          # 上面的脚本会打开 SCHED_AUTOGROUP，而 MTK 的 SCHED_HMP 依赖 !SCHED_AUTOGROUP：SCHED_HMP、
+          # MTK_SCHED_BOOST 会被连带关掉，task_turbo 用的 cpu_prefer 也就没了。Docker / LXC 用不到它
+          sed -i '/CONFIG_SCHED_AUTOGROUP/d' arch/arm64/configs/PFGM00_defconfig
+          echo "# CONFIG_SCHED_AUTOGROUP is not set" >> arch/arm64/configs/PFGM00_defconfig
+          # 安卓的 cpu cgroup 没有配置 cpu.rt_runtime_us，开了它音频/显示的实时线程会拿不到实时优先级
+          sed -i '/CONFIG_RT_GROUP_SCHED/d' arch/arm64/configs/PFGM00_defconfig
+          echo "# CONFIG_RT_GROUP_SCHED is not set" >> arch/arm64/configs/PFGM00_defconfig
 
           cd $GITHUB_WORKSPACE/kernel_workspace
-          wget https://raw.githubusercontent.com/tomxi1997/lxc-docker-support-for-android/refs/heads/main/runcpatch.sh
-          chmod +x runcpatch.sh
-          if [ -f android-kernel/kernel/cgroup.c ]; then
-            ./runcpatch.sh android-kernel/kernel/cgroup.c
-          fi
-          if [ -f android-kernel/kernel/cgroup/cgroup.c ]; then
-            ./runcpatch.sh android-kernel/kernel/cgroup/cgroup.c
-          fi
-
           if [ -f android-kernel/net/netfilter/xt_qtaguid.c ]; then
             wget https://raw.githubusercontent.com/wu17481748/android-lxc-docker/refs/heads/main/xt_qtaguid.patch
             patch -p0 < xt_qtaguid.patch || { echo "⚠️ xt_qtaguid patch 失败"; exit 1; }
@@ -650,7 +646,7 @@ jobs:
               --disable CONFIG_NOMOUNT
           fi
 
-          if [ "$ENABLE_DROIDSPACE" = "true" ]; then
+          if [ "$ENABLE_DROIDSPACE" = "true" ] || [ "$ENABLE_LXC_DOCKER" = "true" ]; then
             ./scripts/config --file out/.config \
               --enable CONFIG_NAMESPACES \
               --enable CONFIG_DEVTMPFS \

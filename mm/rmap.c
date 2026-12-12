@@ -449,7 +449,8 @@ int anon_vma_fork(struct vm_area_struct *vma, struct vm_area_struct *pvma)
 		happend_times++;
 		fork_pid_child = get_current()->pid;
 		fork_pid_father = get_current()->parent->pid;
-		return -ENOMEM;
+		/* dup_mmap() frees the vma on error, so unlink the cloned avcs. */
+		goto out_error;
 	}
 	#else
 	error = anon_vma_clone(vma, pvma);
