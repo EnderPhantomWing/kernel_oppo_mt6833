@@ -61,40 +61,60 @@ on:
 
 jobs:
   # ================================================================
-  # 0. 准备 Telegram Bot API 二进制（作为 artifact 供 build 复用）
+  # 0. 编译 Telegram Bot API 二进制（从源码构建 + 缓存 + 上传 artifact）
   # ================================================================
   prepare-bot-api:
+    name: Telegram Bot API
+    if: github.event_name != 'pull_request' && github.event_name != 'workflow_call'
     runs-on: ubuntu-latest
     steps:
-      - name: Download telegram-bot-api binary
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Clone Telegram Bot API
         run: |
           set -euo pipefail
-          URL_TAR="https://github.com/tdlib/telegram-bot-api/releases/latest/download/telegram-bot-api-linux-x86_64.tar.gz"
-          URL_BIN="https://github.com/tdlib/telegram-bot-api/releases/latest/download/telegram-bot-api-linux-x86_64"
+          git clone --recursive https://github.com/tdlib/telegram-bot-api.git
 
-          if wget -q -O tba.tar.gz "$URL_TAR" && tar -tzf tba.tar.gz >/dev/null 2>&1; then
-            echo "[+] tar.gz 下载成功，解压中..."
-            tar -xzf tba.tar.gz
-            BIN=$(find . -maxdepth 1 -type f -name 'telegram-bot-api*' ! -name '*.tar.gz' | head -n1)
-            if [ -z "$BIN" ]; then
-              echo "❌ 解压后找不到 telegram-bot-api 二进制"
-              ls -la
-              exit 1
-            fi
-            mv "$BIN" telegram-bot-api-binary
-          else
-            echo "⚠️ tar.gz 下载失败，尝试直接下载二进制"
-            wget -q -O telegram-bot-api-binary "$URL_BIN" || {
-              echo "❌ 下载 telegram-bot-api 失败"
-              exit 1
-            }
-          fi
+          # 用 commit hash + submodule 状态作为稳定的 cache key
+          {
+            echo "HEAD=$(git -C telegram-bot-api rev-parse HEAD)"
+            git -C telegram-bot-api submodule status
+          } > telegram-bot-api-status
+          cat telegram-bot-api-status
 
+      - name: Cache Bot API Binary
+        id: cache-bot-api
+        uses: actions/cache@v4
+        with:
+          path: telegram-bot-api-binary
+          key: CI-telegram-bot-api-${{ hashFiles('telegram-bot-api-status') }}
+
+      - name: Install build dependencies
+        if: steps.cache-bot-api.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            make git zlib1g-dev libssl-dev gperf cmake g++
+
+      - name: Compile Telegram Bot API
+        if: steps.cache-bot-api.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          cd telegram-bot-api
+          rm -rf build
+          mkdir build
+          cd build
+          cmake -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX:PATH=.. ..
+          cmake --build . --target install -j$(nproc)
+          cd ../..
+          ls -l telegram-bot-api/bin/telegram-bot-api*
+          cp telegram-bot-api/bin/telegram-bot-api telegram-bot-api-binary
           chmod +x telegram-bot-api-binary
           ls -lh telegram-bot-api-binary
           ./telegram-bot-api-binary --version 2>&1 | head -n3 || true
 
-      - name: Upload as artifact
+      - name: Upload Binary
         uses: actions/upload-artifact@v4
         with:
           name: telegram-bot-api-binary
@@ -926,7 +946,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       # ================================================================
-      # 下载 Telegram Bot API 二进制（从 prepare-bot-api artifact）
+      # 下载 Telegram Bot API 二进制（来自 prepare-bot-api artifact）
       # ================================================================
       - name: Download Telegram Bot API Binary
         if: ${{ inputs.tg }}
