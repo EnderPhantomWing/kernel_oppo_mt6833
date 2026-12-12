@@ -237,19 +237,26 @@ def get_rich_message(extra_caption=None):
         RichTextUrl("Latest Debug build", NIGHTLY_LINK),
     ]
     blocks.append(InputRichBlockParagraph(text=links))
-    if extra_caption:
-        blocks.append(InputRichBlockPreformatted(text=extra_caption))
-    if BRANCH != "main" and GITHUB_REF_TYPE != "tag":
-        blocks.append(
-            InputRichBlockParagraph(
-                text=RichTextBold("⚠️⚠️DEV VERSION, PLEASE BACKUP BEFORE INSTALLATION⚠️⚠️")
-            )
+    blocks.append(
+        InputRichBlockParagraph(
+            text=RichTextBold("⚠️⚠️ PLEASE BACKUP BEFORE INSTALLATION ⚠️⚠️")
         )
-        blocks.append(
-            InputRichBlockParagraph(
-                text=RichTextBold("⚠️⚠️测试版，安装前请备份⚠️⚠️")
-            )
+    )
+    blocks.append(
+        InputRichBlockParagraph(
+            text=RichTextBold("⚠️ WARNING:")
         )
+    )
+    blocks.append(
+        InputRichBlockParagraph(
+            text=RichTextBold("SUSFS only applies to the BakaSU branch; RKSU/KernelSU-Next will automatically ignore this item.")
+        )
+    )
+    blocks.append(
+        InputRichBlockParagraph(
+            text=RichTextBold("LXC/Docker & KVM have been marked as Deprecated. Please build them yourself if needed.")
+        )
+    )
     return InputRichMessage(blocks=blocks, skip_entity_detection=True)
 
 
