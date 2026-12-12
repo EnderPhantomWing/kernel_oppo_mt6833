@@ -53,6 +53,11 @@ on:
         required: false
         default: false
         type: boolean
+      upload_release:
+        description: '上传构建产物至 GitHub Release'
+        required: false
+        default: true
+        type: boolean
       branch:
         description: '选择要克隆的分支(默认 main/4.14.186 主分支)'
         required: true
@@ -142,7 +147,6 @@ jobs:
       - name: 生成矩阵与发布标签
         id: setup
         env:
-          ENABLE_ALL_ROOTS: ${{ inputs.enable_all_roots }}
           ENABLE_KERNELSU: ${{ inputs.enable_kernelsu }}
           ENABLE_KERNELSU_NEXT: ${{ inputs.enable_kernelsu_next }}
           ENABLE_BAKASU: ${{ inputs.enable_bakasu }}
@@ -233,7 +237,6 @@ jobs:
         id: root_config
         shell: bash
         env:
-          ENABLE_ALL_ROOTS: ${{ inputs.enable_all_roots }}
           ENABLE_KERNELSU: ${{ inputs.enable_kernelsu }}
           ENABLE_KERNELSU_NEXT: ${{ inputs.enable_kernelsu_next }}
           ENABLE_BAKASU: ${{ inputs.enable_bakasu }}
@@ -937,7 +940,9 @@ jobs:
             echo ""
             echo "🔗 Links:"
             echo "Workflow: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
-            echo "Release:  ${{ github.server_url }}/${{ github.repository }}/releases/tag/${{ needs.setup.outputs.tag }}"
+            if [ "${{ inputs.upload_release }}" = "true" ]; then
+              echo "Release:  ${{ github.server_url }}/${{ github.repository }}/releases/tag/${{ needs.setup.outputs.tag }}"
+            fi
             echo ""
             echo "Rate with stars 🌟 Github if you like it!"
             echo "Follow👉: @EnderChannelOfficial"
@@ -1008,7 +1013,7 @@ jobs:
   # ================================
   release:
     needs: [setup, build]
-    if: needs.setup.outputs.total != '0'
+    if: needs.setup.outputs.total != '0' && inputs.upload_release
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -1037,6 +1042,7 @@ jobs:
             echo "| **Enable DroidSpace** | ${{ inputs.enable_droidspace }} |"
             echo "| **Enable SUSFS (BakaSU only)** | ${{ inputs.enable_susfs }} |"
             echo "| **Enable NoMount** | ${{ inputs.enable_nomount }} |"
+            echo "| **Upload to Release** | ${{ inputs.upload_release }} |"
             echo ""
             echo "> ⚠️ SUSFS only applies to the BakaSU branch; RKSU/KernelSU-Next will automatically ignore this item."
             echo "> ⚠️ LXC/Docker & KVM have been marked as Deprecated. Please build them yourself if needed."
