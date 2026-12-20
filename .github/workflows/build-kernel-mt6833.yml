@@ -3,28 +3,8 @@ name: Build Kernel for PFGM00-MT6833
 on:
   workflow_dispatch:
     inputs:
-      enable_kernelsu:
-        description: '启用 KernelSU 支持'
-        required: false
-        default: false
-        type: boolean
-      enable_kernelsu_next:
-        description: '启用 KernelSU-Next 支持'
-        required: false
-        default: false
-        type: boolean
       enable_bakasu:
         description: '启用 BakaSU (原ReSukiSU) 支持'
-        required: false
-        default: false
-        type: boolean
-      enable_lxc_docker:
-        description: '启用 LXC / Docker 支持 (Deprecated)'
-        required: false
-        default: false
-        type: boolean
-      enable_kvm:
-        description: '启用 KVM 支持 (Deprecated)'
         required: false
         default: false
         type: boolean
@@ -47,7 +27,7 @@ on:
         description: '启用 NoMount VFS 挂载'
         required: false
         default: false
-        type: boolean
+        type: boolean        
       tg:
         description: '上传构建产物到 Telegram 频道'
         required: false
@@ -59,20 +39,42 @@ on:
         default: true
         type: boolean
       debug:
-        description: '上传打包后的构建调试日志 zip 到 Actions artifacts'
+        description: 'Debug (上传日志到 Actions)'
         required: false
         default: false
         type: boolean
+      bakasu_commit:
+        description: 'BakaSU commit hash (用于拉取 kernel/setup.sh；留空或 main 使用默认 main)'
+        required: false
+        default: 'main'
+        type: string
       branch:
         description: '选择要克隆的分支(默认 main/4.14.186 主分支)'
         required: true
         default: 'main/4.14.186'
         type: string
-      bakasu_commit:
-        description: 'BakaSU commit hash（用于拉取 kernel/setup.sh；留空或 main 使用默认 main）'
+        
+      # Deprecated
+      enable_kernelsu:
+        description: '启用 KernelSU 支持 (Deprecated)'
         required: false
-        default: 'main'
-        type: string
+        default: false
+        type: boolean
+      enable_kernelsu_next:
+        description: '启用 KernelSU-Next 支持 (Deprecated)'
+        required: false
+        default: false
+        type: boolean
+      enable_lxc_docker:
+        description: '启用 LXC / Docker 支持 (Deprecated)'
+        required: false
+        default: false
+        type: boolean
+      enable_kvm:
+        description: '启用 KVM 支持 (Deprecated)'
+        required: false
+        default: false
+        type: boolean
 
 jobs:
   # ================================================================
