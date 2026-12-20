@@ -58,6 +58,11 @@ on:
         required: false
         default: true
         type: boolean
+      debug:
+        description: '上传打包后的构建调试日志 zip 到 Actions artifacts'
+        required: false
+        default: false
+        type: boolean
       branch:
         description: '选择要克隆的分支(默认 main/4.14.186 主分支)'
         required: true
@@ -337,6 +342,7 @@ jobs:
       ENABLE_NOMOUNT: ${{ inputs.enable_nomount }}
       BRANCH: ${{ inputs.branch }}
       BAKASU_COMMIT: ${{ inputs.bakasu_commit }}
+      DEBUG_BUILD: ${{ inputs.debug }}
     permissions:
       contents: write
       packages: read
@@ -808,6 +814,7 @@ jobs:
       - name: 构建内核
         run: |
           set -e
+          set -o pipefail
           cd $GITHUB_WORKSPACE/kernel_workspace/android-kernel
           export PATH="$GITHUB_WORKSPACE/kernel_workspace/clang-aosp/bin:$GITHUB_WORKSPACE/kernel_workspace/gcc64/bin:$GITHUB_WORKSPACE/kernel_workspace/gcc32/bin:$PATH"
           export KBUILD_BUILD_HOST=Github@EnderPhantomWing
@@ -834,7 +841,7 @@ jobs:
 
           make -j$(nproc --all) O=out ARCH=arm64 \
             "${BUILD_ARGS[@]}" \
-            KCFLAGS="$KCFLAGS_VALUE"
+            KCFLAGS="$KCFLAGS_VALUE" 2>&1 | tee "$GITHUB_WORKSPACE/kernel_workspace/build.log"
 
           KERNEL_VERSION=$(make -s O=out ARCH=arm64 kernelrelease | grep -E '^[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)
           echo "KERNEL_VERSION=${KERNEL_VERSION}"
@@ -938,6 +945,162 @@ jobs:
             kernel_workspace/config-*.txt
             kernel_workspace/netfilter-*.txt
             kernel_workspace/android-kernel/out/System.map
+          if-no-files-found: warn
+
+      # ================================================================
+      # Debug: 收集完整构建调试日志并打包为 zip
+      # ================================================================
+      - name: 收集调试日志（debug）
+        if: always() && env.DEBUG_BUILD == 'true'
+        run: |
+          set -euo pipefail
+          WS="$GITHUB_WORKSPACE/kernel_workspace"
+          LOGDIR="$WS/debug-logs-${ROOT_TYPE}"
+          rm -rf "$LOGDIR"
+          mkdir -p "$LOGDIR"
+
+          echo "===== 收集构建日志 ====="
+          [ -f "$WS/build.log" ] && cp "$WS/build.log" "$LOGDIR/build.log" || echo "build.log 不存在"
+          [ -f "$WS/build.log" ] && ls -lh "$LOGDIR/build.log" || true
+
+          echo "===== 收集配置文件 ====="
+          [ -f "$WS/android-kernel/out/.config" ] && cp "$WS/android-kernel/out/.config" "$LOGDIR/out.config" || true
+          [ -f "$WS/android-kernel/.config" ]     && cp "$WS/android-kernel/.config"     "$LOGDIR/kernel-src.config" || true
+          [ -f "$WS/android-kernel/out/System.map" ] && cp "$WS/android-kernel/out/System.map" "$LOGDIR/System.map" || true
+
+          echo "===== 收集版本信息 ====="
+          for f in "$WS"/*.txt; do
+            [ -f "$f" ] && cp "$f" "$LOGDIR/" || true
+          done
+
+          echo "===== 收集 KSU/SUSFS 关键配置 ====="
+          {
+            echo "===== CONFIG_KSU / CONFIG_SUSFS / CONFIG_NOMOUNT ====="
+            grep -E 'CONFIG_KSU|CONFIG_KSU_SUSFS|CONFIG_KSU_MANUAL_HOOK|CONFIG_KSU_TRACEPOINT_HOOK|CONFIG_KSU_SUSFS_SUS_SU|CONFIG_NOMOUNT|CONFIG_KEYS' \
+              "$WS/android-kernel/out/.config" 2>/dev/null || echo "(no match)"
+            echo ""
+            echo "===== ROOT_TYPE / FEATURES ====="
+            echo "ROOT_TYPE=${ROOT_TYPE}"
+            echo "ARTIFACT_NAME=${ARTIFACT_NAME}"
+            echo "ENABLE_SUSFS=${ENABLE_SUSFS}"
+            echo "ENABLE_BBR=${ENABLE_BBR}"
+            echo "ENABLE_DROIDSPACE=${ENABLE_DROIDSPACE}"
+            echo "ENABLE_NOMOUNT=${ENABLE_NOMOUNT}"
+            echo "ENABLE_LXC_DOCKER=${ENABLE_LXC_DOCKER}"
+            echo "ENABLE_KVM=${ENABLE_KVM}"
+            echo "BRANCH=${BRANCH}"
+            echo "BAKASU_COMMIT=${BAKASU_COMMIT:-main}"
+          } > "$LOGDIR/ksu-susfs-config.txt" || true
+
+          echo "===== 收集工具链版本 ====="
+          {
+            echo "===== Clang ====="
+            "$WS/clang-aosp/bin/clang" --version 2>&1 || true
+            echo ""
+            echo "===== ld.lld ====="
+            "$WS/clang-aosp/bin/ld.lld" --version 2>&1 || true
+            echo ""
+            echo "===== GCC 64 ====="
+            "$WS/gcc64/bin/aarch64-linux-android-ld" --version 2>&1 || true
+            echo ""
+            echo "===== GCC 32 ====="
+            "$WS/gcc32/bin/arm-linux-androideabi-ld" --version 2>&1 || true
+          } > "$LOGDIR/toolchain-versions.txt" || true
+
+          echo "===== 收集 git 信息 ====="
+          {
+            echo "===== branch ====="
+            git -C "$WS/android-kernel" rev-parse --abbrev-ref HEAD 2>&1 || true
+            echo ""
+            echo "===== HEAD ====="
+            git -C "$WS/android-kernel" log -1 --pretty=fuller 2>&1 || true
+            echo ""
+            echo "===== log -20 ====="
+            git -C "$WS/android-kernel" log --oneline -20 2>&1 || true
+            echo ""
+            echo "===== status ====="
+            git -C "$WS/android-kernel" status 2>&1 || true
+            echo ""
+            echo "===== diff --stat ====="
+            git -C "$WS/android-kernel" diff --stat 2>&1 || true
+          } > "$LOGDIR/git-info.txt" || true
+
+          echo "===== 收集 KSU/SUSFS 文件清单 ====="
+          {
+            echo "===== drivers/kernelsu files ====="
+            find "$WS/android-kernel/drivers/kernelsu" -type f 2>/dev/null | sort || true
+            echo ""
+            echo "===== susfs files (maxdepth 3) ====="
+            find "$WS/android-kernel" -maxdepth 3 -iname '*susfs*' 2>/dev/null | sort || true
+            echo ""
+            echo "===== uid_policy.c 存在性 ====="
+            for p in \
+              "$WS/android-kernel/drivers/kernelsu/policy/uid_policy.c" \
+              "$WS/android-kernel/KernelSU/policy/uid_policy.c" \
+              "$WS/android-kernel/kernel/policy/uid_policy.c"; do
+              [ -f "$p" ] && echo "FOUND: $p" || true
+            done
+          } > "$LOGDIR/ksu-susfs-tree.txt" || true
+
+          echo "===== 收集 uid_policy.c 前 60 行 ====="
+          for p in \
+            "$WS/android-kernel/drivers/kernelsu/policy/uid_policy.c" \
+            "$WS/android-kernel/KernelSU/policy/uid_policy.c" \
+            "$WS/android-kernel/kernel/policy/uid_policy.c"; do
+            if [ -f "$p" ]; then
+              cp "$p" "$LOGDIR/uid_policy.c"
+              head -n 60 "$p" > "$LOGDIR/uid_policy.c.head60" || true
+              break
+            fi
+          done
+
+          echo "===== 收集补丁脚本 & 临时文件 ====="
+          for f in susfs_inline_hook_patches.sh nomount-setup.sh \
+                   ksu-4.14.patch susfs-4.14.patch; do
+            [ -f "$WS/android-kernel/$f" ] && cp "$WS/android-kernel/$f" "$LOGDIR/" || true
+            [ -f "$WS/$f" ]                 && cp "$WS/$f"                 "$LOGDIR/" || true
+          done
+
+          echo "===== 收集 ccache 统计 ====="
+          ccache -s > "$LOGDIR/ccache-stats.txt" 2>&1 || true
+
+          echo "===== 收集磁盘/环境 ====="
+          {
+            echo "===== uname -a ====="
+            uname -a
+            echo ""
+            echo "===== env (过滤敏感) ====="
+            env | grep -E '^(ROOT_TYPE|ARTIFACT_NAME|ENABLE_|BRANCH|BAKASU_COMMIT|LOCALVERSION|KBUILD_)=' || true
+            echo ""
+            echo "===== nproc ====="
+            nproc
+            echo ""
+            echo "===== df -h ====="
+            df -h || true
+          } > "$LOGDIR/env-info.txt" || true
+
+          echo "===== 收集失败 log 摘要（如存在） ====="
+          if [ -f "$LOGDIR/build.log" ]; then
+            grep -iE 'error:|Error [0-9]|fatal:|undefined reference|No such file' \
+              "$LOGDIR/build.log" > "$LOGDIR/errors-summary.txt" 2>/dev/null || \
+              echo "(no error lines found)" > "$LOGDIR/errors-summary.txt"
+            echo "----- errors-summary.txt -----"
+            head -n 40 "$LOGDIR/errors-summary.txt" || true
+          fi
+
+          echo "===== 打包调试日志 ====="
+          cd "$WS"
+          ZIP_NAME="debug-logs-${ROOT_TYPE}.zip"
+          rm -f "$ZIP_NAME"
+          zip -r9 "$ZIP_NAME" "debug-logs-${ROOT_TYPE}"
+          ls -lh "$ZIP_NAME"
+
+      - name: 上传调试日志（debug）
+        if: always() && env.DEBUG_BUILD == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: debug-logs-${{ matrix.root }}
+          path: kernel_workspace/debug-logs-*.zip
           if-no-files-found: warn
 
       # ================================================================
@@ -1098,6 +1261,7 @@ jobs:
             echo "| **Enable DroidSpace** | ${{ inputs.enable_droidspace }} |"
             echo "| **Enable SUSFS (BakaSU only)** | ${{ inputs.enable_susfs }} |"
             echo "| **Enable NoMount** | ${{ inputs.enable_nomount }} |"
+            echo "| **Enable Debug Logs** | ${{ inputs.debug }} |"
             echo "| **Upload to Release** | ${{ inputs.upload_release }} |"
             echo ""
             echo "> ⚠️ SUSFS only applies to the BakaSU branch; RKSU/KernelSU-Next will automatically ignore this item."
