@@ -63,6 +63,11 @@ on:
         required: true
         default: 'main/4.14.186'
         type: string
+      bakasu_commit:
+        description: 'BakaSU commit hash（用于拉取 kernel/setup.sh；留空或 main 使用默认 main）'
+        required: false
+        default: 'main'
+        type: string
 
 jobs:
   # ================================================================
@@ -101,7 +106,6 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             make git zlib1g-dev libssl-dev gperf cmake g++
-
       - name: Compile Telegram Bot API
         if: steps.cache-bot-api.outputs.cache-hit != 'true'
         run: |
@@ -332,6 +336,7 @@ jobs:
       ENABLE_SUSFS: ${{ inputs.enable_susfs }}
       ENABLE_NOMOUNT: ${{ inputs.enable_nomount }}
       BRANCH: ${{ inputs.branch }}
+      BAKASU_COMMIT: ${{ inputs.bakasu_commit }}
     permissions:
       contents: write
       packages: read
@@ -490,14 +495,26 @@ jobs:
             curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh" | bash -s legacy
           else
             git clone --bare https://github.com/Baka-SU/BakaSU.git
-            COUNT=$(git -C BakaSU.git rev-list --count HEAD)
+            BAKASU_REF="${BAKASU_COMMIT:-main}"
+            if [ -z "$BAKASU_REF" ] || [ "$BAKASU_REF" = "main" ]; then
+              BAKASU_REF="main"
+              COUNT=$(git -C BakaSU.git rev-list --count HEAD)
+            else
+              if ! git -C BakaSU.git rev-parse --verify "${BAKASU_REF}^{commit}" >/dev/null 2>&1; then
+                echo "ERROR: BakaSU commit '${BAKASU_REF}' 不存在于 Baka-SU/BakaSU 仓库"
+                exit 1
+              fi
+              COUNT=$(git -C BakaSU.git rev-list --count "${BAKASU_REF}")
+            fi
             MV=$((30000 + COUNT + 700))
             echo "bakasu_manager_version_code=$MV"
+            echo "BAKASU_REF=$BAKASU_REF"
             echo "$MV" > manager_version_bakasu.txt
 
             cd android-kernel
             rm -rf KernelSU
-            curl -LSs "https://raw.githubusercontent.com/Baka-SU/BakaSU/main/kernel/setup.sh" | bash
+            echo "KSU_LOG: 拉取 BakaSU setup.sh (ref=${BAKASU_REF})"
+            curl -LSs "https://raw.githubusercontent.com/Baka-SU/BakaSU/${BAKASU_REF}/kernel/setup.sh" | bash
           fi
 
           if [ "$ENABLE_SUSFS" = "true" ] && [ "$ROOT_TYPE" = "bakasu" ]; then
@@ -516,6 +533,44 @@ jobs:
               fi
             done
           fi
+
+      - name: 修补 uid_policy.c (添加 linux/eventpoll.h)
+        run: |
+          set -e
+          cd $GITHUB_WORKSPACE/kernel_workspace/android-kernel
+
+          TARGET=""
+          for cand in \
+            "drivers/kernelsu/policy/uid_policy.c" \
+            "KernelSU/policy/uid_policy.c" \
+            "kernel/policy/uid_policy.c"; do
+            if [ -f "$cand" ]; then
+              TARGET="$cand"
+              break
+            fi
+          done
+
+          if [ -z "$TARGET" ]; then
+            echo "INFO: 未找到 uid_policy.c（当前 root=${ROOT_TYPE} 可能不使用该路径），跳过修复"
+            exit 0
+          fi
+
+          echo "===== 目标文件: $TARGET ====="
+
+          if grep -q 'linux/eventpoll.h' "$TARGET"; then
+            echo "[OK] $TARGET 已包含 linux/eventpoll.h，无需修改"
+          else
+            awk '!done && /^#include/ { print "#include <linux/eventpoll.h>"; done=1 } { print }' \
+              "$TARGET" > "$TARGET.tmp"
+            mv "$TARGET.tmp" "$TARGET"
+            echo "[OK] 已在第一个 #include 前插入 linux/eventpoll.h"
+          fi
+
+          echo "===== 头部前 40 行 ====="
+          head -n 40 "$TARGET"
+
+          grep -q 'linux/eventpoll.h' "$TARGET" \
+            || { echo "ERROR: linux/eventpoll.h 插入失败"; exit 1; }
 
       - name: LXC/Docker 支持
         if: env.ENABLE_LXC_DOCKER == 'true'
@@ -1033,6 +1088,7 @@ jobs:
             echo "| Variable | Value |"
             echo "|------|-----|"
             echo "| **Branch** | ${{ inputs.branch }} |"
+            echo "| **BakaSU Commit** | ${{ inputs.bakasu_commit }} |"
             echo "| **Total** | ${{ needs.setup.outputs.total }} |"
             echo "| **Publish Tag** | ${{ needs.setup.outputs.tag }} |"
             echo "| **Tag Features** | \`${{ needs.setup.outputs.tag_features }}\` |"
