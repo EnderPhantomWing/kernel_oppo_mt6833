@@ -540,7 +540,7 @@ restart:
 			continue;
 		/* Wait for dquot users */
 		if (atomic_read(&dquot->dq_count)) {
-			atomic_inc(&dquot->dq_count);
+			dqgrab(dquot);
 			spin_unlock(&dq_list_lock);
 			/*
 			 * Once dqput() wakes us up, we know it's time to free
@@ -901,8 +901,9 @@ we_slept:
 	 * smp_mb__before_atomic() in dquot_acquire().
 	 */
 	smp_rmb();
-	/* Has somebody invalidated entry under us? */
-	WARN_ON_ONCE(hlist_unhashed(&dquot->dq_hash));
+#ifdef CONFIG_QUOTA_DEBUG
+	BUG_ON(!dquot->dq_sb);	/* Has somebody invalidated entry under us? */
+#endif
 out:
 	if (empty)
 		do_destroy_dquot(empty);
@@ -2381,8 +2382,7 @@ static int vfs_load_quota_inode(struct inode *inode, int type, int format_id,
 
 	error = add_dquot_ref(sb, type);
 	if (error)
-		dquot_disable(sb, type,
-			      DQUOT_USAGE_ENABLED | DQUOT_LIMITS_ENABLED);
+		dquot_disable(sb, type, flags);
 
 	return error;
 out_file_init:

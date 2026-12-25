@@ -22,8 +22,6 @@
 #include <net/net_namespace.h>
 #include <net/sock.h>
 
-#define NFT_SET_MAX_ANONLEN 16
-
 static LIST_HEAD(nf_tables_expressions);
 static LIST_HEAD(nf_tables_objects);
 
@@ -141,39 +139,6 @@ static void nft_trans_destroy(struct nft_trans *trans)
 	kfree(trans);
 }
 
-static void __nft_set_trans_bind(const struct nft_ctx *ctx, struct nft_set *set,
-				 bool bind)
-{
-	struct net *net = ctx->net;
-	struct nft_trans *trans;
-
-	if (!(set->flags & NFT_SET_ANONYMOUS))
-		return;
-
-	list_for_each_entry_reverse(trans, &net->nft.commit_list, list) {
-		switch (trans->msg_type) {
-		case NFT_MSG_NEWSET:
-			if (nft_trans_set(trans) == set)
-				nft_trans_set_bound(trans) = bind;
-			break;
-		case NFT_MSG_NEWSETELEM:
-			if (nft_trans_elem_set(trans) == set)
-				nft_trans_elem_set_bound(trans) = bind;
-			break;
-		}
-	}
-}
-
-static void nft_set_trans_bind(const struct nft_ctx *ctx, struct nft_set *set)
-{
-	return __nft_set_trans_bind(ctx, set, true);
-}
-
-static void nft_set_trans_unbind(const struct nft_ctx *ctx, struct nft_set *set)
-{
-	return __nft_set_trans_bind(ctx, set, false);
-}
-
 static int nf_tables_register_hooks(struct net *net,
 				    const struct nft_table *table,
 				    struct nft_chain *chain,
@@ -249,10 +214,22 @@ static int nft_delchain(struct nft_ctx *ctx)
 	if (err < 0)
 		return err;
 
-	nft_use_dec(&ctx->table->use);
+	ctx->table->use--;
 	nft_deactivate_next(ctx->net, ctx->chain);
 
 	return err;
+}
+
+/* either expr ops provide both activate/deactivate, or neither */
+static bool nft_expr_check_ops(const struct nft_expr_ops *ops)
+{
+	if (!ops)
+		return true;
+
+	if (WARN_ON_ONCE((!ops->activate ^ !ops->deactivate)))
+		return false;
+
+	return true;
 }
 
 static void nft_rule_expr_activate(const struct nft_ctx *ctx,
@@ -270,15 +247,14 @@ static void nft_rule_expr_activate(const struct nft_ctx *ctx,
 }
 
 static void nft_rule_expr_deactivate(const struct nft_ctx *ctx,
-				     struct nft_rule *rule,
-				     enum nft_trans_phase phase)
+				     struct nft_rule *rule)
 {
 	struct nft_expr *expr;
 
 	expr = nft_expr_first(rule);
 	while (expr != nft_expr_last(rule) && expr->ops) {
 		if (expr->ops->deactivate)
-			expr->ops->deactivate(ctx, expr, phase);
+			expr->ops->deactivate(ctx, expr);
 
 		expr = nft_expr_next(expr);
 	}
@@ -290,7 +266,7 @@ nf_tables_delrule_deactivate(struct nft_ctx *ctx, struct nft_rule *rule)
 	/* You cannot delete the same rule twice */
 	if (nft_is_active_next(ctx->net, rule)) {
 		nft_deactivate_next(ctx->net, rule);
-		nft_use_dec(&ctx->chain->use);
+		ctx->chain->use--;
 		return 0;
 	}
 	return -ENOENT;
@@ -329,7 +305,7 @@ static int nft_delrule(struct nft_ctx *ctx, struct nft_rule *rule)
 		nft_trans_destroy(trans);
 		return err;
 	}
-	nft_rule_expr_deactivate(ctx, rule, NFT_TRANS_PREPARE);
+	nft_rule_expr_deactivate(ctx, rule);
 
 	return 0;
 }
@@ -350,7 +326,7 @@ static int nft_delrule_by_chain(struct nft_ctx *ctx)
 	return 0;
 }
 
-static int nft_trans_set_add(const struct nft_ctx *ctx, int msg_type,
+static int nft_trans_set_add(struct nft_ctx *ctx, int msg_type,
 			     struct nft_set *set)
 {
 	struct nft_trans *trans;
@@ -370,7 +346,7 @@ static int nft_trans_set_add(const struct nft_ctx *ctx, int msg_type,
 	return 0;
 }
 
-static int nft_delset(const struct nft_ctx *ctx, struct nft_set *set)
+static int nft_delset(struct nft_ctx *ctx, struct nft_set *set)
 {
 	int err;
 
@@ -379,7 +355,7 @@ static int nft_delset(const struct nft_ctx *ctx, struct nft_set *set)
 		return err;
 
 	nft_deactivate_next(ctx->net, set);
-	nft_use_dec(&ctx->table->use);
+	ctx->table->use--;
 
 	return err;
 }
@@ -411,7 +387,7 @@ static int nft_delobj(struct nft_ctx *ctx, struct nft_object *obj)
 		return err;
 
 	nft_deactivate_next(ctx->net, obj);
-	nft_use_dec(&ctx->table->use);
+	ctx->table->use--;
 
 	return err;
 }
@@ -745,30 +721,6 @@ err:
 	return ret;
 }
 
-static bool nft_supported_family(u8 family)
-{
-	return false
-#ifdef CONFIG_NF_TABLES_INET
-		|| family == NFPROTO_INET
-#endif
-#ifdef CONFIG_NF_TABLES_IPV4
-		|| family == NFPROTO_IPV4
-#endif
-#ifdef CONFIG_NF_TABLES_ARP
-		|| family == NFPROTO_ARP
-#endif
-#ifdef CONFIG_NF_TABLES_NETDEV
-		|| family == NFPROTO_NETDEV
-#endif
-#if IS_ENABLED(CONFIG_NF_TABLES_BRIDGE)
-		|| family == NFPROTO_BRIDGE
-#endif
-#ifdef CONFIG_NF_TABLES_IPV6
-		|| family == NFPROTO_IPV6
-#endif
-		;
-}
-
 static int nf_tables_newtable(struct net *net, struct sock *nlsk,
 			      struct sk_buff *skb, const struct nlmsghdr *nlh,
 			      const struct nlattr * const nla[],
@@ -783,9 +735,6 @@ static int nf_tables_newtable(struct net *net, struct sock *nlsk,
 	u32 flags = 0;
 	struct nft_ctx ctx;
 	int err;
-
-	if (!nft_supported_family(family))
-		return -EOPNOTSUPP;
 
 	afi = nf_tables_afinfo_lookup(net, family, true);
 	if (IS_ERR(afi))
@@ -1449,6 +1398,9 @@ static int nf_tables_addchain(struct nft_ctx *ctx, u8 family, u8 genmask,
 	unsigned int i;
 	int err;
 
+	if (table->use == UINT_MAX)
+		return -EOVERFLOW;
+
 	if (nla[NFTA_CHAIN_HOOK]) {
 		struct nft_chain_hook hook;
 		struct nf_hook_ops *ops;
@@ -1516,22 +1468,16 @@ static int nf_tables_addchain(struct nft_ctx *ctx, u8 family, u8 genmask,
 	if (err < 0)
 		goto err1;
 
-	if (!nft_use_inc(&table->use)) {
-		err = -EMFILE;
-		goto err_use;
-	}
-
 	ctx->chain = chain;
 	err = nft_trans_chain_add(ctx, NFT_MSG_NEWCHAIN);
 	if (err < 0)
 		goto err2;
 
+	table->use++;
 	list_add_tail_rcu(&chain->list, &table->chains);
 
 	return 0;
 err2:
-	nft_use_dec_restore(&table->use);
-err_use:
 	nf_tables_unregister_hooks(net, table, chain, afi->nops);
 err1:
 	nf_tables_chain_destroy(chain);
@@ -1790,6 +1736,9 @@ static int nf_tables_delchain(struct net *net, struct sock *nlsk,
  */
 int nft_register_expr(struct nft_expr_type *type)
 {
+	if (!nft_expr_check_ops(type->ops))
+		return -EINVAL;
+
 	nfnl_lock(NFNL_SUBSYS_NFTABLES);
 	if (type->family == NFPROTO_UNSPEC)
 		list_add_tail_rcu(&type->list, &nf_tables_expressions);
@@ -1817,17 +1766,14 @@ EXPORT_SYMBOL_GPL(nft_unregister_expr);
 static const struct nft_expr_type *__nft_expr_type_get(u8 family,
 						       struct nlattr *nla)
 {
-	const struct nft_expr_type *type, *candidate = NULL;
+	const struct nft_expr_type *type;
 
-	list_for_each_entry_rcu(type, &nf_tables_expressions, list) {
-		if (!nla_strcmp(nla, type->name)) {
-			if (!type->family && !candidate)
-				candidate = type;
-			else if (type->family == family)
-				candidate = type;
-		}
+	list_for_each_entry(type, &nf_tables_expressions, list) {
+		if (!nla_strcmp(nla, type->name) &&
+		    (!type->family || type->family == family))
+			return type;
 	}
-	return candidate;
+	return NULL;
 }
 
 static const struct nft_expr_type *nft_expr_type_get(u8 family,
@@ -1838,13 +1784,9 @@ static const struct nft_expr_type *nft_expr_type_get(u8 family,
 	if (nla == NULL)
 		return ERR_PTR(-EINVAL);
 
-	rcu_read_lock();
 	type = __nft_expr_type_get(family, nla);
-	if (type != NULL && try_module_get(type->owner)) {
-		rcu_read_unlock();
+	if (type != NULL && try_module_get(type->owner))
 		return type;
-	}
-	rcu_read_unlock();
 
 #ifdef CONFIG_MODULES
 	if (type == NULL) {
@@ -1944,6 +1886,10 @@ static int nf_tables_expr_parse(const struct nft_ctx *ctx,
 				       (const struct nlattr * const *)info->tb);
 		if (IS_ERR(ops)) {
 			err = PTR_ERR(ops);
+			goto err1;
+		}
+		if (!nft_expr_check_ops(ops)) {
+			err = -EINVAL;
 			goto err1;
 		}
 	} else
@@ -2346,7 +2292,7 @@ static void nf_tables_rule_destroy(const struct nft_ctx *ctx,
 static void nf_tables_rule_release(const struct nft_ctx *ctx,
 				   struct nft_rule *rule)
 {
-	nft_rule_expr_deactivate(ctx, rule, NFT_TRANS_RELEASE);
+	nft_rule_expr_deactivate(ctx, rule);
 	nf_tables_rule_destroy(ctx, rule);
 }
 
@@ -2405,6 +2351,9 @@ static int nf_tables_newrule(struct net *net, struct sock *nlsk,
 		if (!create || nlh->nlmsg_flags & NLM_F_REPLACE)
 			return -EINVAL;
 		handle = nf_tables_alloc_handle(table);
+
+		if (chain->use == UINT_MAX)
+			return -EOVERFLOW;
 	}
 
 	if (nla[NFTA_RULE_POSITION]) {
@@ -2472,28 +2421,23 @@ static int nf_tables_newrule(struct net *net, struct sock *nlsk,
 		expr = nft_expr_next(expr);
 	}
 
-	if (!nft_use_inc(&chain->use)) {
-		err = -EMFILE;
-		goto err2;
-	}
-
 	if (nlh->nlmsg_flags & NLM_F_REPLACE) {
 		trans = nft_trans_rule_add(&ctx, NFT_MSG_NEWRULE, rule);
 		if (trans == NULL) {
 			err = -ENOMEM;
-			goto err_destroy_flow_rule;
+			goto err2;
 		}
 		err = nft_delrule(&ctx, old_rule);
 		if (err < 0) {
 			nft_trans_destroy(trans);
-			goto err_destroy_flow_rule;
+			goto err2;
 		}
 
 		list_add_tail_rcu(&rule->list, &old_rule->list);
 	} else {
 		if (nft_trans_rule_add(&ctx, NFT_MSG_NEWRULE, rule) == NULL) {
 			err = -ENOMEM;
-			goto err_destroy_flow_rule;
+			goto err2;
 		}
 
 		if (nlh->nlmsg_flags & NLM_F_APPEND) {
@@ -2508,14 +2452,11 @@ static int nf_tables_newrule(struct net *net, struct sock *nlsk,
 				list_add_rcu(&rule->list, &chain->rules);
 		}
 	}
-
+	chain->use++;
 	return 0;
 
-err_destroy_flow_rule:
-	nft_use_dec_restore(&chain->use);
 err2:
-	nft_rule_expr_deactivate(&ctx, rule, NFT_TRANS_PREPARE_ERROR);
-	nf_tables_rule_destroy(&ctx, rule);
+	nf_tables_rule_release(&ctx, rule);
 err1:
 	for (i = 0; i < n; i++) {
 		if (info[i].ops != NULL)
@@ -2525,7 +2466,6 @@ err1:
 }
 
 static struct nft_rule *nft_rule_lookup_byid(const struct net *net,
-					     const struct nft_chain *chain,
 					     const struct nlattr *nla)
 {
 	u32 id = ntohl(nla_get_be32(nla));
@@ -2535,7 +2475,6 @@ static struct nft_rule *nft_rule_lookup_byid(const struct net *net,
 		struct nft_rule *rule = nft_trans_rule(trans);
 
 		if (trans->msg_type == NFT_MSG_NEWRULE &&
-		    trans->ctx.chain == chain &&
 		    id == nft_trans_rule_id(trans))
 			return rule;
 	}
@@ -2582,7 +2521,7 @@ static int nf_tables_delrule(struct net *net, struct sock *nlsk,
 
 			err = nft_delrule(&ctx, rule);
 		} else if (nla[NFTA_RULE_ID]) {
-			rule = nft_rule_lookup_byid(net, chain, nla[NFTA_RULE_ID]);
+			rule = nft_rule_lookup_byid(net, nla[NFTA_RULE_ID]);
 			if (IS_ERR(rule))
 				return PTR_ERR(rule);
 
@@ -2796,7 +2735,6 @@ static struct nft_set *nf_tables_set_lookup(const struct nft_table *table,
 }
 
 static struct nft_set *nf_tables_set_lookup_byid(const struct net *net,
-						 const struct nft_table *table,
 						 const struct nlattr *nla,
 						 u8 genmask)
 {
@@ -2808,7 +2746,6 @@ static struct nft_set *nf_tables_set_lookup_byid(const struct net *net,
 			struct nft_set *set = nft_trans_set(trans);
 
 			if (id == nft_trans_set_id(trans) &&
-			    set->table == table &&
 			    nft_active_genmask(set, genmask))
 				return set;
 		}
@@ -2829,7 +2766,7 @@ struct nft_set *nft_set_lookup(const struct net *net,
 		if (!nla_set_id)
 			return set;
 
-		set = nf_tables_set_lookup_byid(net, table, nla_set_id, genmask);
+		set = nf_tables_set_lookup_byid(net, nla_set_id, genmask);
 	}
 	return set;
 }
@@ -2846,9 +2783,6 @@ static int nf_tables_set_alloc_name(struct nft_ctx *ctx, struct nft_set *set,
 	p = strchr(name, '%');
 	if (p != NULL) {
 		if (p[1] != 'd' || strchr(p + 2, '%'))
-			return -EINVAL;
-
-		if (strnlen(name, NFT_SET_MAX_ANONLEN) >= NFT_SET_MAX_ANONLEN)
 			return -EINVAL;
 
 		inuse = (unsigned long *)get_zeroed_page(GFP_KERNEL);
@@ -2948,8 +2882,7 @@ static int nf_tables_fill_set(struct sk_buff *skb, const struct nft_ctx *ctx,
 			goto nla_put_failure;
 	}
 
-	if (set->udata &&
-	    nla_put(skb, NFTA_SET_USERDATA, set->udlen, set->udata))
+	if (nla_put(skb, NFTA_SET_USERDATA, set->udlen, set->udata))
 		goto nla_put_failure;
 
 	desc = nla_nest_start(skb, NFTA_SET_DESC);
@@ -3204,12 +3137,6 @@ static int nf_tables_newset(struct net *net, struct sock *nlsk,
 		if ((flags & (NFT_SET_EVAL | NFT_SET_OBJECT)) ==
 			     (NFT_SET_EVAL | NFT_SET_OBJECT))
 			return -EOPNOTSUPP;
-		if ((flags & (NFT_SET_ANONYMOUS | NFT_SET_TIMEOUT | NFT_SET_EVAL)) ==
-			     (NFT_SET_ANONYMOUS | NFT_SET_TIMEOUT))
-			return -EOPNOTSUPP;
-		if ((flags & (NFT_SET_CONSTANT | NFT_SET_TIMEOUT)) ==
-			     (NFT_SET_CONSTANT | NFT_SET_TIMEOUT))
-			return -EOPNOTSUPP;
 	}
 
 	dtype = 0;
@@ -3250,10 +3177,6 @@ static int nf_tables_newset(struct net *net, struct sock *nlsk,
 	if (nla[NFTA_SET_TIMEOUT] != NULL) {
 		if (!(flags & NFT_SET_TIMEOUT))
 			return -EINVAL;
-
-		if (flags & NFT_SET_ANONYMOUS)
-			return -EOPNOTSUPP;
-
 		timeout = msecs_to_jiffies(be64_to_cpu(nla_get_be64(
 						nla[NFTA_SET_TIMEOUT])));
 	}
@@ -3261,10 +3184,6 @@ static int nf_tables_newset(struct net *net, struct sock *nlsk,
 	if (nla[NFTA_SET_GC_INTERVAL] != NULL) {
 		if (!(flags & NFT_SET_TIMEOUT))
 			return -EINVAL;
-
-		if (flags & NFT_SET_ANONYMOUS)
-			return -EOPNOTSUPP;
-
 		gc_int = ntohl(nla_get_be32(nla[NFTA_SET_GC_INTERVAL]));
 	}
 
@@ -3317,15 +3236,10 @@ static int nf_tables_newset(struct net *net, struct sock *nlsk,
 	if (ops->privsize != NULL)
 		size = ops->privsize(nla, &desc);
 
-	if (!nft_use_inc(&table->use)) {
-		err = -EMFILE;
-		goto err1;
-	}
-
 	set = kvzalloc(sizeof(*set) + size + udlen, GFP_KERNEL);
 	if (!set) {
 		err = -ENOMEM;
-		goto err_alloc;
+		goto err1;
 	}
 
 	name = nla_strdup(nla[NFTA_SET_NAME], GFP_KERNEL);
@@ -3346,7 +3260,6 @@ static int nf_tables_newset(struct net *net, struct sock *nlsk,
 	}
 
 	INIT_LIST_HEAD(&set->bindings);
-	set->table = table;
 	set->ops   = ops;
 	set->ktype = ktype;
 	set->klen  = desc.klen;
@@ -3370,7 +3283,7 @@ static int nf_tables_newset(struct net *net, struct sock *nlsk,
 		goto err4;
 
 	list_add_tail_rcu(&set->list, &table->sets);
-
+	table->use++;
 	return 0;
 
 err4:
@@ -3379,8 +3292,6 @@ err3:
 	kfree(set->name);
 err2:
 	kvfree(set);
-err_alloc:
-	nft_use_dec_restore(&table->use);
 err1:
 	module_put(ops->type->owner);
 	return err;
@@ -3388,13 +3299,17 @@ err1:
 
 static void nft_set_destroy(struct nft_set *set)
 {
-	if (WARN_ON(set->use > 0))
-		return;
-
 	set->ops->destroy(set);
 	module_put(set->ops->type->owner);
 	kfree(set->name);
 	kvfree(set);
+}
+
+static void nf_tables_set_destroy(const struct nft_ctx *ctx, struct nft_set *set)
+{
+	list_del_rcu(&set->list);
+	nf_tables_set_notify(ctx, set, NFT_MSG_DELSET, GFP_ATOMIC);
+	nft_set_destroy(set);
 }
 
 static int nf_tables_delset(struct net *net, struct sock *nlsk,
@@ -3421,18 +3336,12 @@ static int nf_tables_delset(struct net *net, struct sock *nlsk,
 	if (IS_ERR(set))
 		return PTR_ERR(set);
 
-	if (set->use ||
+	if (!list_empty(&set->bindings) ||
 	    (nlh->nlmsg_flags & NLM_F_NONREC && atomic_read(&set->nelems) > 0))
 		return -EBUSY;
 
 	return nft_delset(&ctx, set);
 }
-
-static int nft_validate_register_store(const struct nft_ctx *ctx,
-				       enum nft_registers reg,
-				       const struct nft_data *data,
-				       enum nft_data_types type,
-				       unsigned int len);
 
 static int nf_tables_bind_check_setelem(const struct nft_ctx *ctx,
 					struct nft_set *set,
@@ -3479,77 +3388,22 @@ int nf_tables_bind_set(const struct nft_ctx *ctx, struct nft_set *set,
 			return iter.err;
 	}
 bind:
-	if (!nft_use_inc(&set->use))
-		return -EMFILE;
-
 	binding->chain = ctx->chain;
 	list_add_tail_rcu(&binding->list, &set->bindings);
-	nft_set_trans_bind(ctx, set);
-
 	return 0;
 }
 EXPORT_SYMBOL_GPL(nf_tables_bind_set);
 
 void nf_tables_unbind_set(const struct nft_ctx *ctx, struct nft_set *set,
-			  struct nft_set_binding *binding, bool event)
+			  struct nft_set_binding *binding)
 {
 	list_del_rcu(&binding->list);
 
-	if (list_empty(&set->bindings) && set->flags & NFT_SET_ANONYMOUS) {
-		list_del_rcu(&set->list);
-		if (event)
-			nf_tables_set_notify(ctx, set, NFT_MSG_DELSET,
-					     GFP_KERNEL);
-	}
+	if (list_empty(&set->bindings) && set->flags & NFT_SET_ANONYMOUS &&
+	    nft_is_active(ctx->net, set))
+		nf_tables_set_destroy(ctx, set);
 }
 EXPORT_SYMBOL_GPL(nf_tables_unbind_set);
-
-void nf_tables_activate_set(const struct nft_ctx *ctx, struct nft_set *set)
-{
-	if (set->flags & NFT_SET_ANONYMOUS)
-		nft_clear(ctx->net, set);
-
-	nft_use_inc_restore(&set->use);
-}
-EXPORT_SYMBOL_GPL(nf_tables_activate_set);
-
-void nf_tables_deactivate_set(const struct nft_ctx *ctx, struct nft_set *set,
-			      struct nft_set_binding *binding,
-			      enum nft_trans_phase phase)
-{
-	switch (phase) {
-	case NFT_TRANS_PREPARE_ERROR:
-		nft_set_trans_unbind(ctx, set);
-		if (set->flags & NFT_SET_ANONYMOUS)
-			nft_deactivate_next(ctx->net, set);
-		else
-			list_del_rcu(&binding->list);
-
-		nft_use_dec(&set->use);
-		break;
-	case NFT_TRANS_PREPARE:
-		if (set->flags & NFT_SET_ANONYMOUS)
-			nft_deactivate_next(ctx->net, set);
-
-		nft_use_dec(&set->use);
-		return;
-	case NFT_TRANS_ABORT:
-	case NFT_TRANS_RELEASE:
-		nft_use_dec(&set->use);
-		/* fall through */
-	default:
-		nf_tables_unbind_set(ctx, set, binding,
-				     phase == NFT_TRANS_COMMIT);
-	}
-}
-EXPORT_SYMBOL_GPL(nf_tables_deactivate_set);
-
-void nf_tables_destroy_set(const struct nft_ctx *ctx, struct nft_set *set)
-{
-	if (list_empty(&set->bindings) && set->flags & NFT_SET_ANONYMOUS)
-		nft_set_destroy(set);
-}
-EXPORT_SYMBOL_GPL(nf_tables_destroy_set);
 
 const struct nft_set_ext_type nft_set_ext_types[] = {
 	[NFT_SET_EXT_KEY]		= {
@@ -3717,11 +3571,7 @@ static int nf_tables_dump_setelem(const struct nft_ctx *ctx,
 				  const struct nft_set_iter *iter,
 				  struct nft_set_elem *elem)
 {
-	const struct nft_set_ext *ext = nft_set_elem_ext(set, elem->priv);
 	struct nft_set_dump_args *args;
-
-	if (nft_set_elem_expired(ext))
-		return 0;
 
 	args = container_of(iter, struct nft_set_dump_args, iter);
 	return nf_tables_fill_setelem(args->skb, set, elem);
@@ -3824,24 +3674,6 @@ nla_put_failure:
 static int nf_tables_dump_set_done(struct netlink_callback *cb)
 {
 	kfree(cb->data);
-	return 0;
-}
-
-static int nft_setelem_parse_key(struct nft_ctx *ctx, struct nft_set *set,
-				 struct nft_data *key, struct nlattr *attr)
-{
-	struct nft_data_desc desc;
-	int err;
-
-	err = nft_data_init(ctx, key, NFT_DATA_VALUE_MAXLEN, &desc, attr);
-	if (err < 0)
-		return err;
-
-	if (desc.type != NFT_DATA_VALUE || desc.len != set->klen) {
-		nft_data_release(key, desc.type);
-		return -EINVAL;
-	}
-
 	return 0;
 }
 
@@ -4012,7 +3844,7 @@ void nft_set_elem_destroy(const struct nft_set *set, void *elem,
 	if (destroy_expr && nft_set_ext_exists(ext, NFT_SET_EXT_EXPR))
 		nf_tables_expr_destroy(NULL, nft_set_ext_expr(ext));
 	if (nft_set_ext_exists(ext, NFT_SET_EXT_OBJREF))
-		nft_use_dec(&(*nft_set_ext_obj(ext))->use);
+		(*nft_set_ext_obj(ext))->use--;
 	kfree(elem);
 }
 EXPORT_SYMBOL_GPL(nft_set_elem_destroy);
@@ -4045,44 +3877,19 @@ static int nft_setelem_parse_flags(const struct nft_set *set,
 	return 0;
 }
 
-static int nft_setelem_parse_data(struct nft_ctx *ctx, struct nft_set *set,
-				  struct nft_data_desc *desc,
-				  struct nft_data *data,
-				  struct nlattr *attr)
-{
-	u32 dtype;
-	int err;
-
-	err = nft_data_init(ctx, data, NFT_DATA_VALUE_MAXLEN, desc, attr);
-	if (err < 0)
-		return err;
-
-	if (set->dtype == NFT_DATA_VERDICT)
-		dtype = NFT_DATA_VERDICT;
-	else
-		dtype = NFT_DATA_VALUE;
-
-	if (dtype != desc->type ||
-	    set->dlen != desc->len) {
-		nft_data_release(data, desc->type);
-		return -EINVAL;
-	}
-
-	return 0;
-}
-
 static int nft_add_set_elem(struct nft_ctx *ctx, struct nft_set *set,
 			    const struct nlattr *attr, u32 nlmsg_flags)
 {
 	struct nlattr *nla[NFTA_SET_ELEM_MAX + 1];
 	u8 genmask = nft_genmask_next(ctx->net);
+	struct nft_data_desc d1, d2;
 	struct nft_set_ext_tmpl tmpl;
 	struct nft_set_ext *ext, *ext2;
 	struct nft_set_elem elem;
 	struct nft_set_binding *binding;
 	struct nft_object *obj = NULL;
 	struct nft_userdata *udata;
-	struct nft_data_desc desc;
+	struct nft_data data;
 	enum nft_registers dreg;
 	struct nft_trans *trans;
 	u32 flags = 0;
@@ -4134,12 +3941,15 @@ static int nft_add_set_elem(struct nft_ctx *ctx, struct nft_set *set,
 		timeout = set->timeout;
 	}
 
-	err = nft_setelem_parse_key(ctx, set, &elem.key.val,
-				    nla[NFTA_SET_ELEM_KEY]);
+	err = nft_data_init(ctx, &elem.key.val, sizeof(elem.key), &d1,
+			    nla[NFTA_SET_ELEM_KEY]);
 	if (err < 0)
 		goto err1;
+	err = -EINVAL;
+	if (d1.type != NFT_DATA_VALUE || d1.len != set->klen)
+		goto err2;
 
-	nft_set_ext_add_length(&tmpl, NFT_SET_EXT_KEY, set->klen);
+	nft_set_ext_add_length(&tmpl, NFT_SET_EXT_KEY, d1.len);
 	if (timeout > 0) {
 		nft_set_ext_add(&tmpl, NFT_SET_EXT_EXPIRATION);
 		if (timeout != set->timeout)
@@ -4155,24 +3965,20 @@ static int nft_add_set_elem(struct nft_ctx *ctx, struct nft_set *set,
 					   set->objtype, genmask);
 		if (IS_ERR(obj)) {
 			err = PTR_ERR(obj);
-			obj = NULL;
 			goto err2;
 		}
-
-		if (!nft_use_inc(&obj->use)) {
-			err = -EMFILE;
-			obj = NULL;
-			goto err2;
-		}
-
 		nft_set_ext_add(&tmpl, NFT_SET_EXT_OBJREF);
 	}
 
 	if (nla[NFTA_SET_ELEM_DATA] != NULL) {
-		err = nft_setelem_parse_data(ctx, set, &desc, &elem.data.val,
-					     nla[NFTA_SET_ELEM_DATA]);
+		err = nft_data_init(ctx, &data, sizeof(data), &d2,
+				    nla[NFTA_SET_ELEM_DATA]);
 		if (err < 0)
 			goto err2;
+
+		err = -EINVAL;
+		if (set->dtype != NFT_DATA_VERDICT && d2.len != set->dlen)
+			goto err3;
 
 		dreg = nft_type_to_reg(set->dtype);
 		list_for_each_entry(binding, &set->bindings, list) {
@@ -4187,13 +3993,13 @@ static int nft_add_set_elem(struct nft_ctx *ctx, struct nft_set *set,
 				continue;
 
 			err = nft_validate_register_store(&bind_ctx, dreg,
-							  &elem.data.val,
-							  desc.type, desc.len);
+							  &data,
+							  d2.type, d2.len);
 			if (err < 0)
 				goto err3;
 		}
 
-		nft_set_ext_add_length(&tmpl, NFT_SET_EXT_DATA, desc.len);
+		nft_set_ext_add_length(&tmpl, NFT_SET_EXT_DATA, d2.len);
 	}
 
 	/* The full maximum length of userdata can exceed the maximum
@@ -4209,8 +4015,7 @@ static int nft_add_set_elem(struct nft_ctx *ctx, struct nft_set *set,
 	}
 
 	err = -ENOMEM;
-	elem.priv = nft_set_elem_init(set, &tmpl, elem.key.val.data,
-				      elem.data.val.data,
+	elem.priv = nft_set_elem_init(set, &tmpl, elem.key.val.data, data.data,
 				      timeout, GFP_KERNEL);
 	if (elem.priv == NULL)
 		goto err3;
@@ -4223,8 +4028,10 @@ static int nft_add_set_elem(struct nft_ctx *ctx, struct nft_set *set,
 		udata->len = ulen - 1;
 		nla_memcpy(&udata->data, nla[NFTA_SET_ELEM_USERDATA], ulen);
 	}
-	if (obj)
+	if (obj) {
 		*nft_set_ext_obj(ext) = obj;
+		obj->use++;
+	}
 
 	trans = nft_trans_elem_alloc(ctx, NFT_MSG_NEWSETELEM, set);
 	if (trans == NULL)
@@ -4270,15 +4077,14 @@ err6:
 err5:
 	kfree(trans);
 err4:
+	if (obj)
+		obj->use--;
 	kfree(elem.priv);
 err3:
 	if (nla[NFTA_SET_ELEM_DATA] != NULL)
-		nft_data_release(&elem.data.val, desc.type);
+		nft_data_release(&data, d2.type);
 err2:
-	if (obj)
-		nft_use_dec_restore(&obj->use);
-
-	nft_data_release(&elem.key.val, NFT_DATA_VALUE);
+	nft_data_release(&elem.key.val, d1.type);
 err1:
 	return err;
 }
@@ -4305,7 +4111,7 @@ static int nf_tables_newsetelem(struct net *net, struct sock *nlsk,
 				   genmask);
 	if (IS_ERR(set)) {
 		if (nla[NFTA_SET_ELEM_LIST_SET_ID]) {
-			set = nf_tables_set_lookup_byid(net, ctx.table,
+			set = nf_tables_set_lookup_byid(net,
 					nla[NFTA_SET_ELEM_LIST_SET_ID],
 					genmask);
 		}
@@ -4313,16 +4119,13 @@ static int nf_tables_newsetelem(struct net *net, struct sock *nlsk,
 			return PTR_ERR(set);
 	}
 
-	if (!list_empty(&set->bindings) &&
-	    (set->flags & (NFT_SET_CONSTANT | NFT_SET_ANONYMOUS)))
+	if (!list_empty(&set->bindings) && set->flags & NFT_SET_CONSTANT)
 		return -EBUSY;
 
 	nla_for_each_nested(attr, nla[NFTA_SET_ELEM_LIST_ELEMENTS], rem) {
 		err = nft_add_set_elem(&ctx, set, attr, nlh->nlmsg_flags);
-		if (err < 0) {
-			NL_SET_BAD_ATTR(extack, attr);
+		if (err < 0)
 			break;
-		}
 	}
 	return err;
 }
@@ -4340,14 +4143,11 @@ static int nf_tables_newsetelem(struct net *net, struct sock *nlsk,
  */
 void nft_data_hold(const struct nft_data *data, enum nft_data_types type)
 {
-	struct nft_chain *chain;
-
 	if (type == NFT_DATA_VERDICT) {
 		switch (data->verdict.code) {
 		case NFT_JUMP:
 		case NFT_GOTO:
-			chain = data->verdict.chain;
-			nft_use_inc_restore(&chain->use);
+			data->verdict.chain->use++;
 			break;
 		}
 	}
@@ -4362,7 +4162,7 @@ static void nft_set_elem_activate(const struct net *net,
 	if (nft_set_ext_exists(ext, NFT_SET_EXT_DATA))
 		nft_data_hold(nft_set_ext_data(ext), set->dtype);
 	if (nft_set_ext_exists(ext, NFT_SET_EXT_OBJREF))
-		nft_use_inc_restore(&(*nft_set_ext_obj(ext))->use);
+		(*nft_set_ext_obj(ext))->use++;
 }
 
 static void nft_set_elem_deactivate(const struct net *net,
@@ -4374,7 +4174,7 @@ static void nft_set_elem_deactivate(const struct net *net,
 	if (nft_set_ext_exists(ext, NFT_SET_EXT_DATA))
 		nft_data_release(nft_set_ext_data(ext), set->dtype);
 	if (nft_set_ext_exists(ext, NFT_SET_EXT_OBJREF))
-		nft_use_dec(&(*nft_set_ext_obj(ext))->use);
+		(*nft_set_ext_obj(ext))->use--;
 }
 
 static int nft_del_setelem(struct nft_ctx *ctx, struct nft_set *set,
@@ -4382,6 +4182,7 @@ static int nft_del_setelem(struct nft_ctx *ctx, struct nft_set *set,
 {
 	struct nlattr *nla[NFTA_SET_ELEM_MAX + 1];
 	struct nft_set_ext_tmpl tmpl;
+	struct nft_data_desc desc;
 	struct nft_set_elem elem;
 	struct nft_set_ext *ext;
 	struct nft_trans *trans;
@@ -4392,10 +4193,11 @@ static int nft_del_setelem(struct nft_ctx *ctx, struct nft_set *set,
 	err = nla_parse_nested(nla, NFTA_SET_ELEM_MAX, attr,
 			       nft_set_elem_policy, NULL);
 	if (err < 0)
-		return err;
+		goto err1;
 
+	err = -EINVAL;
 	if (nla[NFTA_SET_ELEM_KEY] == NULL)
-		return -EINVAL;
+		goto err1;
 
 	nft_set_ext_prepare(&tmpl);
 
@@ -4405,31 +4207,37 @@ static int nft_del_setelem(struct nft_ctx *ctx, struct nft_set *set,
 	if (flags != 0)
 		nft_set_ext_add(&tmpl, NFT_SET_EXT_FLAGS);
 
-	err = nft_setelem_parse_key(ctx, set, &elem.key.val,
-				    nla[NFTA_SET_ELEM_KEY]);
+	err = nft_data_init(ctx, &elem.key.val, sizeof(elem.key), &desc,
+			    nla[NFTA_SET_ELEM_KEY]);
 	if (err < 0)
-		return err;
+		goto err1;
 
-	nft_set_ext_add_length(&tmpl, NFT_SET_EXT_KEY, set->klen);
+	err = -EINVAL;
+	if (desc.type != NFT_DATA_VALUE || desc.len != set->klen)
+		goto err2;
+
+	nft_set_ext_add_length(&tmpl, NFT_SET_EXT_KEY, desc.len);
 
 	err = -ENOMEM;
 	elem.priv = nft_set_elem_init(set, &tmpl, elem.key.val.data, NULL, 0,
 				      GFP_KERNEL);
 	if (elem.priv == NULL)
-		goto fail_elem;
+		goto err2;
 
 	ext = nft_set_elem_ext(set, elem.priv);
 	if (flags)
 		*nft_set_ext_flags(ext) = flags;
 
 	trans = nft_trans_elem_alloc(ctx, NFT_MSG_DELSETELEM, set);
-	if (trans == NULL)
-		goto fail_trans;
+	if (trans == NULL) {
+		err = -ENOMEM;
+		goto err3;
+	}
 
 	priv = set->ops->deactivate(ctx->net, set, &elem);
 	if (priv == NULL) {
 		err = -ENOENT;
-		goto fail_ops;
+		goto err4;
 	}
 	kfree(elem.priv);
 	elem.priv = priv;
@@ -4440,12 +4248,13 @@ static int nft_del_setelem(struct nft_ctx *ctx, struct nft_set *set,
 	list_add_tail(&trans->list, &ctx->net->nft.commit_list);
 	return 0;
 
-fail_ops:
+err4:
 	kfree(trans);
-fail_trans:
+err3:
 	kfree(elem.priv);
-fail_elem:
-	nft_data_release(&elem.key.val, NFT_DATA_VALUE);
+err2:
+	nft_data_release(&elem.key.val, desc.type);
+err1:
 	return err;
 }
 
@@ -4498,9 +4307,7 @@ static int nf_tables_delsetelem(struct net *net, struct sock *nlsk,
 				   genmask);
 	if (IS_ERR(set))
 		return PTR_ERR(set);
-
-	if (!list_empty(&set->bindings) &&
-	    (set->flags & (NFT_SET_CONSTANT | NFT_SET_ANONYMOUS)))
+	if (!list_empty(&set->bindings) && set->flags & NFT_SET_CONSTANT)
 		return -EBUSY;
 
 	if (nla[NFTA_SET_ELEM_LIST_ELEMENTS] == NULL) {
@@ -4515,10 +4322,9 @@ static int nf_tables_delsetelem(struct net *net, struct sock *nlsk,
 
 	nla_for_each_nested(attr, nla[NFTA_SET_ELEM_LIST_ELEMENTS], rem) {
 		err = nft_del_setelem(&ctx, set, attr);
-		if (err < 0) {
-			NL_SET_BAD_ATTR(extack, attr);
+		if (err < 0)
 			break;
-		}
+
 		set->ndeact++;
 	}
 	return err;
@@ -4750,14 +4556,9 @@ static int nf_tables_newobj(struct net *net, struct sock *nlsk,
 
 	nft_ctx_init(&ctx, net, skb, nlh, afi, table, NULL, nla);
 
-	if (!nft_use_inc(&table->use))
-		return -EMFILE;
-
 	type = nft_obj_type_get(objtype);
-	if (IS_ERR(type)) {
-		err = PTR_ERR(type);
-		goto err_type;
-	}
+	if (IS_ERR(type))
+		return PTR_ERR(type);
 
 	obj = nft_obj_init(&ctx, type, nla[NFTA_OBJ_DATA]);
 	if (IS_ERR(obj)) {
@@ -4776,7 +4577,7 @@ static int nf_tables_newobj(struct net *net, struct sock *nlsk,
 		goto err3;
 
 	list_add_tail_rcu(&obj->list, &table->objects);
-
+	table->use++;
 	return 0;
 err3:
 	kfree(obj->name);
@@ -4786,9 +4587,6 @@ err2:
 	kfree(obj);
 err1:
 	module_put(type->owner);
-err_type:
-	nft_use_dec_restore(&table->use);
-
 	return err;
 }
 
@@ -5379,9 +5177,6 @@ static int nf_tables_commit(struct net *net, struct sk_buff *skb)
 			nf_tables_rule_notify(&trans->ctx,
 					      nft_trans_rule(trans),
 					      NFT_MSG_DELRULE);
-			nft_rule_expr_deactivate(&trans->ctx,
-						 nft_trans_rule(trans),
-						 NFT_TRANS_COMMIT);
 			break;
 		case NFT_MSG_NEWSET:
 			nft_clear(net, nft_trans_set(trans));
@@ -5390,7 +5185,7 @@ static int nf_tables_commit(struct net *net, struct sk_buff *skb)
 			 */
 			if (nft_trans_set(trans)->flags & NFT_SET_ANONYMOUS &&
 			    !list_empty(&nft_trans_set(trans)->bindings))
-				nft_use_dec(&trans->ctx.table->use);
+				trans->ctx.table->use--;
 
 			nf_tables_set_notify(&trans->ctx, nft_trans_set(trans),
 					     NFT_MSG_NEWSET, GFP_KERNEL);
@@ -5459,8 +5254,7 @@ static void nf_tables_abort_release(struct nft_trans *trans)
 		nf_tables_rule_destroy(&trans->ctx, nft_trans_rule(trans));
 		break;
 	case NFT_MSG_NEWSET:
-		if (!nft_trans_set_bound(trans))
-			nft_set_destroy(nft_trans_set(trans));
+		nft_set_destroy(nft_trans_set(trans));
 		break;
 	case NFT_MSG_NEWSETELEM:
 		nft_set_elem_destroy(nft_trans_elem_set(trans),
@@ -5504,7 +5298,7 @@ static int nf_tables_abort(struct net *net, struct sk_buff *skb)
 				kfree(nft_trans_chain_name(trans));
 				nft_trans_destroy(trans);
 			} else {
-				nft_use_dec_restore(&trans->ctx.table->use);
+				trans->ctx.table->use--;
 				list_del_rcu(&trans->ctx.chain->list);
 				nf_tables_unregister_hooks(trans->ctx.net,
 							   trans->ctx.table,
@@ -5513,41 +5307,31 @@ static int nf_tables_abort(struct net *net, struct sk_buff *skb)
 			}
 			break;
 		case NFT_MSG_DELCHAIN:
-			nft_use_inc_restore(&trans->ctx.table->use);
+			trans->ctx.table->use++;
 			nft_clear(trans->ctx.net, trans->ctx.chain);
 			nft_trans_destroy(trans);
 			break;
 		case NFT_MSG_NEWRULE:
-			nft_use_dec_restore(&trans->ctx.chain->use);
+			trans->ctx.chain->use--;
 			list_del_rcu(&nft_trans_rule(trans)->list);
-			nft_rule_expr_deactivate(&trans->ctx,
-						 nft_trans_rule(trans),
-						 NFT_TRANS_ABORT);
+			nft_rule_expr_deactivate(&trans->ctx, nft_trans_rule(trans));
 			break;
 		case NFT_MSG_DELRULE:
-			nft_use_inc_restore(&trans->ctx.chain->use);
+			trans->ctx.chain->use++;
 			nft_clear(trans->ctx.net, nft_trans_rule(trans));
 			nft_rule_expr_activate(&trans->ctx, nft_trans_rule(trans));
 			nft_trans_destroy(trans);
 			break;
 		case NFT_MSG_NEWSET:
-			nft_use_dec_restore(&trans->ctx.table->use);
-			if (nft_trans_set_bound(trans)) {
-				nft_trans_destroy(trans);
-				break;
-			}
+			trans->ctx.table->use--;
 			list_del_rcu(&nft_trans_set(trans)->list);
 			break;
 		case NFT_MSG_DELSET:
-			nft_use_inc_restore(&trans->ctx.table->use);
+			trans->ctx.table->use++;
 			nft_clear(trans->ctx.net, nft_trans_set(trans));
 			nft_trans_destroy(trans);
 			break;
 		case NFT_MSG_NEWSETELEM:
-			if (nft_trans_elem_set_bound(trans)) {
-				nft_trans_destroy(trans);
-				break;
-			}
 			te = (struct nft_trans_elem *)trans->data;
 
 			te->set->ops->remove(net, te->set, &te->elem);
@@ -5563,11 +5347,11 @@ static int nf_tables_abort(struct net *net, struct sk_buff *skb)
 			nft_trans_destroy(trans);
 			break;
 		case NFT_MSG_NEWOBJ:
-			nft_use_dec_restore(&trans->ctx.table->use);
+			trans->ctx.table->use--;
 			list_del_rcu(&nft_trans_obj(trans)->list);
 			break;
 		case NFT_MSG_DELOBJ:
-			nft_use_inc_restore(&trans->ctx.table->use);
+			trans->ctx.table->use++;
 			nft_clear(trans->ctx.net, nft_trans_obj(trans));
 			nft_trans_destroy(trans);
 			break;
@@ -5767,7 +5551,7 @@ EXPORT_SYMBOL_GPL(nft_parse_u32_check);
  *	Registers used to be 128 bit wide, these register numbers will be
  *	mapped to the corresponding 32 bit register numbers.
  */
-static unsigned int nft_parse_register(const struct nlattr *attr)
+unsigned int nft_parse_register(const struct nlattr *attr)
 {
 	unsigned int reg;
 
@@ -5779,6 +5563,7 @@ static unsigned int nft_parse_register(const struct nlattr *attr)
 		return reg + NFT_REG_SIZE / NFT_REG32_SIZE - NFT_REG32_00;
 	}
 }
+EXPORT_SYMBOL_GPL(nft_parse_register);
 
 /**
  *	nft_dump_register - dump a register value to a netlink attribute
@@ -5811,7 +5596,7 @@ EXPORT_SYMBOL_GPL(nft_dump_register);
  * 	Validate that the input register is one of the general purpose
  * 	registers and that the length of the load is within the bounds.
  */
-static int nft_validate_register_load(enum nft_registers reg, unsigned int len)
+int nft_validate_register_load(enum nft_registers reg, unsigned int len)
 {
 	if (reg < NFT_REG_1 * NFT_REG_SIZE / NFT_REG32_SIZE)
 		return -EINVAL;
@@ -5822,21 +5607,7 @@ static int nft_validate_register_load(enum nft_registers reg, unsigned int len)
 
 	return 0;
 }
-
-int nft_parse_register_load(const struct nlattr *attr, u8 *sreg, u32 len)
-{
-	u32 reg;
-	int err;
-
-	reg = nft_parse_register(attr);
-	err = nft_validate_register_load(reg, len);
-	if (err < 0)
-		return err;
-
-	*sreg = reg;
-	return 0;
-}
-EXPORT_SYMBOL_GPL(nft_parse_register_load);
+EXPORT_SYMBOL_GPL(nft_validate_register_load);
 
 /**
  *	nft_validate_register_store - validate an expressions' register store
@@ -5852,11 +5623,10 @@ EXPORT_SYMBOL_GPL(nft_parse_register_load);
  * 	A value of NULL for the data means that its runtime gathered
  * 	data.
  */
-static int nft_validate_register_store(const struct nft_ctx *ctx,
-				       enum nft_registers reg,
-				       const struct nft_data *data,
-				       enum nft_data_types type,
-				       unsigned int len)
+int nft_validate_register_store(const struct nft_ctx *ctx,
+				enum nft_registers reg,
+				const struct nft_data *data,
+				enum nft_data_types type, unsigned int len)
 {
 	int err;
 
@@ -5895,24 +5665,7 @@ static int nft_validate_register_store(const struct nft_ctx *ctx,
 		return 0;
 	}
 }
-
-int nft_parse_register_store(const struct nft_ctx *ctx,
-			     const struct nlattr *attr, u8 *dreg,
-			     const struct nft_data *data,
-			     enum nft_data_types type, unsigned int len)
-{
-	int err;
-	u32 reg;
-
-	reg = nft_parse_register(attr);
-	err = nft_validate_register_store(ctx, reg, data, type, len);
-	if (err < 0)
-		return err;
-
-	*dreg = reg;
-	return 0;
-}
-EXPORT_SYMBOL_GPL(nft_parse_register_store);
+EXPORT_SYMBOL_GPL(nft_validate_register_store);
 
 static const struct nla_policy nft_verdict_policy[NFTA_VERDICT_MAX + 1] = {
 	[NFTA_VERDICT_CODE]	= { .type = NLA_U32 },
@@ -5935,9 +5688,6 @@ static int nft_verdict_init(const struct nft_ctx *ctx, struct nft_data *data,
 
 	if (!tb[NFTA_VERDICT_CODE])
 		return -EINVAL;
-
-	/* zero padding hole for memcmp */
-	memset(data, 0, sizeof(*data));
 	data->verdict.code = ntohl(nla_get_be32(tb[NFTA_VERDICT_CODE]));
 
 	switch (data->verdict.code) {
@@ -5959,9 +5709,8 @@ static int nft_verdict_init(const struct nft_ctx *ctx, struct nft_data *data,
 			return PTR_ERR(chain);
 		if (nft_is_base_chain(chain))
 			return -EOPNOTSUPP;
-		if (!nft_use_inc(&chain->use))
-			return -EMFILE;
 
+		chain->use++;
 		data->verdict.chain = chain;
 		break;
 	default:
@@ -5975,13 +5724,10 @@ static int nft_verdict_init(const struct nft_ctx *ctx, struct nft_data *data,
 
 static void nft_verdict_uninit(const struct nft_data *data)
 {
-	struct nft_chain *chain;
-
 	switch (data->verdict.code) {
 	case NFT_JUMP:
 	case NFT_GOTO:
-		chain = data->verdict.chain;
-		nft_use_dec(&chain->use);
+		data->verdict.chain->use--;
 		break;
 	}
 }
@@ -6142,11 +5888,11 @@ int __nft_release_basechain(struct nft_ctx *ctx)
 				   ctx->afi->nops);
 	list_for_each_entry_safe(rule, nr, &ctx->chain->rules, list) {
 		list_del(&rule->list);
-		nft_use_dec(&ctx->chain->use);
+		ctx->chain->use--;
 		nf_tables_rule_release(ctx, rule);
 	}
 	list_del(&ctx->chain->list);
-	nft_use_dec(&ctx->table->use);
+	ctx->table->use--;
 	nf_tables_chain_destroy(ctx->chain);
 
 	return 0;
@@ -6176,23 +5922,23 @@ static void __nft_release_afinfo(struct net *net, struct nft_af_info *afi)
 			ctx.chain = chain;
 			list_for_each_entry_safe(rule, nr, &chain->rules, list) {
 				list_del(&rule->list);
-				nft_use_dec(&chain->use);
+				chain->use--;
 				nf_tables_rule_release(&ctx, rule);
 			}
 		}
 		list_for_each_entry_safe(set, ns, &table->sets, list) {
 			list_del(&set->list);
-			nft_use_dec(&table->use);
+			table->use--;
 			nft_set_destroy(set);
 		}
 		list_for_each_entry_safe(obj, ne, &table->objects, list) {
 			list_del(&obj->list);
-			nft_use_dec(&table->use);
+			table->use--;
 			nft_obj_destroy(obj);
 		}
 		list_for_each_entry_safe(chain, nc, &table->chains, list) {
 			list_del(&chain->list);
-			nft_use_dec(&table->use);
+			table->use--;
 			nf_tables_chain_destroy(chain);
 		}
 		list_del(&table->list);
@@ -6215,25 +5961,18 @@ static int __init nf_tables_module_init(void)
 		goto err1;
 	}
 
-	err = register_pernet_subsys(&nf_tables_net_ops);
+	err = nf_tables_core_module_init();
 	if (err < 0)
 		goto err2;
 
-	err = nf_tables_core_module_init();
+	err = nfnetlink_subsys_register(&nf_tables_subsys);
 	if (err < 0)
 		goto err3;
 
-	/* must be last */
-	err = nfnetlink_subsys_register(&nf_tables_subsys);
-	if (err < 0)
-		goto err4;
-
 	pr_info("nf_tables: (c) 2007-2009 Patrick McHardy <kaber@trash.net>\n");
-	return err;
-err4:
-	nf_tables_core_module_exit();
+	return register_pernet_subsys(&nf_tables_net_ops);
 err3:
-	unregister_pernet_subsys(&nf_tables_net_ops);
+	nf_tables_core_module_exit();
 err2:
 	kfree(info);
 err1:
