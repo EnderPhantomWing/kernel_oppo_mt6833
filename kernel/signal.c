@@ -52,6 +52,9 @@
 #include <asm/unistd.h>
 #include <asm/siginfo.h>
 #include <asm/cacheflush.h>
+#ifdef CONFIG_REKERNEL
+#include "../drivers/rekernel/rekernel.h"
+#endif /* CONFIG_REKERNEL */
 #include "audit.h"	/* audit_signal_info() */
 #ifdef OPLUS_FEATURE_HANS_FREEZE
 #include <linux/hans.h>
@@ -1237,6 +1240,12 @@ int do_send_sig_info(int sig, struct siginfo *info, struct task_struct *p,
 {
 	unsigned long flags;
 	int ret = -ESRCH;
+
+#ifdef CONFIG_REKERNEL
+	if (sig == SIGKILL || sig == SIGTERM || sig == SIGABRT || sig == SIGQUIT)
+		rekernel_report(REKERNEL_REPORT_SIGNAL, sig, task_tgid_nr(current), current,
+				task_tgid_nr(p), p, false, NULL);
+#endif /* CONFIG_REKERNEL */
 
 #ifdef OPLUS_FEATURE_HANS_FREEZE
 	if (is_frozen_tg(p)  /*signal receiver thread group is frozen?*/
